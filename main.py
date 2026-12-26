@@ -98,12 +98,12 @@ def max_matching_size(n, adj):
 
 def solve_component(alive_u, masks):
     bit = BIT
-    # Compact elements of alive_u to 0..U-1 and order by (deg, nbr_deg)
+    # Compact elements of alive_u and order by (deg, nbr_deg) in a single remap pass
     elems = []
     x = alive_u
     while x:
         lsb = x & -x
-        elems.append(lsb.bit_length() - 1)
+        elems.append(lsb)
         x ^= lsb
     u = len(elems)
     if u == 0:
@@ -111,71 +111,45 @@ def solve_component(alive_u, masks):
     if u == 1:
         return 1
 
-    # Map original element bit -> temporary index, compute deg and nbr
-    pos_map = {}
-    for idx, e in enumerate(elems):
-        pos_map[bit[e]] = idx
-
-    # Remap masks to 0..u-1 first
-    rmasks = []
+    full = (1 << u) - 1
+    deg_b = {eb: 0 for eb in elems}
+    nbr_b_raw = {eb: 0 for eb in elems}
+    active_masks = []
     for s in masks:
         ms = s & alive_u
         if ms:
-            nm = 0
-            while ms:
-                lsb = ms & -ms
-                nm |= bit[pos_map[lsb]]
-                ms ^= lsb
-            rmasks.append(nm)
+            if ms == alive_u:
+                return 1
+            active_masks.append(ms)
+            x = ms
+            while x:
+                lsb = x & -x
+                deg_b[lsb] += 1
+                nbr_b_raw[lsb] |= ms
+                x ^= lsb
 
-    full = (1 << u) - 1
-    # Check trivial 1-cover
-    for s in rmasks:
-        if s == full:
-            return 1
+    elems.sort(key=lambda eb: (deg_b[eb], nbr_b_raw[eb].bit_count()))
+    eb_to_new_bit = {}
+    eb_to_inv_d = {}
+    for idx, eb in enumerate(elems):
+        eb_to_new_bit[eb] = bit[idx]
+        eb_to_inv_d[eb] = SCALE // deg_b[eb]
 
-    # Compute element degree and conflict neighborhood size
-    deg = [0] * u
-    nbr_raw = [0] * u
-    for s in rmasks:
-        x = s
-        while x:
-            lsb = x & -x
-            e = lsb.bit_length() - 1
-            deg[e] += 1
-            nbr_raw[e] |= s
-            x ^= lsb
-
-    order = sorted(range(u), key=lambda e: (deg[e], nbr_raw[e].bit_count()))
-    rank = [0] * u
-    for new_i, old_i in enumerate(order):
-        rank[old_i] = new_i
-
-    # Re-encode masks in sorted element order, sort subsets by descending size
-    smasks = []
-    for s in rmasks:
+    # Re-encode masks directly into final sorted element order, sort by descending (size, rarity)
+    smasks_scored = []
+    for ms in active_masks:
         nm = 0
-        x = s
+        w = 0
+        x = ms
         while x:
             lsb = x & -x
-            nm |= bit[rank[lsb.bit_length() - 1]]
+            nm |= eb_to_new_bit[lsb]
+            w += eb_to_inv_d[lsb]
             x ^= lsb
-        smasks.append(nm)
-    smasks.sort(key=int.bit_count, reverse=True)
+        smasks_scored.append((nm.bit_count(), w, nm))
+    smasks_scored.sort(reverse=True)
+    smasks = [t[2] for t in smasks_scored]
     m = len(smasks)
-
-    # Build cov[e] (bitmask of subset indices covering e) and nbr[e] (bitmask of conflicting elements)
-    cov = [0] * u
-    nbr = [0] * u
-    for i, s in enumerate(smasks):
-        sb = bit[i]
-        x = s
-        while x:
-            lsb = x & -x
-            e = lsb.bit_length() - 1
-            cov[e] |= sb
-            nbr[e] |= s
-            x ^= lsb
 
     max_k = smasks[0].bit_count()
     if max_k <= 2:
@@ -192,96 +166,33 @@ def solve_component(alive_u, masks):
                 adj[b_].append(a)
         return u - max_matching_size(u, adj)
 
-    # --- Greedy Upper Bounds + Redundancy Removal ---
-    def prune_cover(chosen):
-        k = len(chosen)
-        if k <= 2:
-            return k
-        # Drop any redundant subset
-        kept = list(chosen)
-        i = len(kept) - 1
-        while i >= 0:
-            uni = 0
-            for j, s in enumerate(kept):
-                if j != i:
-                    uni |= s
-            if uni == full:
-                kept.pop(i)
-            i -= 1
-        return len(kept)
+    # Build cov[e] (bitmask of subset indices covering e) and nbr[e] (conflicting elements)
+    cov = [0] * u
+    nbr = [0] * u
+    for i, s in enumerate(smasks):
+        sb = bit[i]
+        x = s
+        while x:
+            lsb = x & -x
+            e = lsb.bit_length() - 1
+            cov[e] |= sb
+            nbr[e] |= s
+            x ^= lsb
 
-    # Greedy 1: max newly covered elements
-    rem = full
-    chosen = []
-    while rem:
-        best_s = 0
-        best_c = 0
-        for s in smasks:
-            c = (s & rem).bit_count()
-            if c > best_c:
-                best_c = c
-                best_s = s
-        chosen.append(best_s)
-        rem &= ~best_s
-    ub = prune_cover(chosen)
+    cov_b = {bit[e]: cov[e] for e in range(u)}
+    nbr_b = {bit[e]: nbr[e] for e in range(u)}
+    smask_b = {bit[i]: smasks[i] for i in range(m)}
+    all_avail = (1 << m) - 1
 
-    # Greedy 2: pick rarest uncovered element, then largest covering subset
-    rem = full
-    chosen2 = []
-    while rem:
-        # find min-deg uncovered element (static deg order: lsb is already min static deg!)
-        lsb = rem & -rem
-        c_mask = cov[lsb.bit_length() - 1]
-        best_s = 0
-        best_c = 0
-        while c_mask:
-            sb = c_mask & -c_mask
-            s = smasks[sb.bit_length() - 1]
-            cnt = (s & rem).bit_count()
-            if cnt > best_c:
-                best_c = cnt
-                best_s = s
-            c_mask ^= sb
-        chosen2.append(best_s)
-        rem &= ~best_s
-    ub2 = prune_cover(chosen2)
-    if ub2 < ub:
-        ub = ub2
-
-    # Greedy 3: rarity-weighted greedy
-    inv_d = [SCALE // cov[e].bit_count() for e in range(u)]
-    rem = full
-    chosen3 = []
-    while rem:
-        best_s = 0
-        best_w = 0
-        for s in smasks:
-            ov = s & rem
-            if ov:
-                w = 0
-                while ov:
-                    lsb = ov & -ov
-                    w += inv_d[lsb.bit_length() - 1]
-                    ov ^= lsb
-                if w > best_w:
-                    best_w = w
-                    best_s = s
-        chosen3.append(best_s)
-        rem &= ~best_s
-    ub3 = prune_cover(chosen3)
-    if ub3 < ub:
-        ub = ub3
-
-    # --- Root Lower Bound ---
-    # LB 1: volume
+    # --- Root Lower Bound (computed first so UB can stop early when ub == root_lb) ---
     root_lb = (u + max_k - 1) // max_k
-    # LB 2: packing (static order + dynamic min-degree order)
+
+    # Static packing bound
     pk = full
     lb_pk = 0
     while pk:
         lb_pk += 1
-        lsb = pk & -pk
-        pk &= ~nbr[lsb.bit_length() - 1]
+        pk &= ~nbr_b[pk & -pk]
     if lb_pk > root_lb:
         root_lb = lb_pk
 
@@ -290,24 +201,23 @@ def solve_component(alive_u, masks):
     lb_pk2 = 0
     while pk:
         lb_pk2 += 1
-        best_e = -1
+        best_eb = 0
         best_nd = 99
         x = pk
         while x:
             lsb = x & -x
-            e = lsb.bit_length() - 1
-            nd = (nbr[e] & pk).bit_count()
+            nd = (nbr_b[lsb] & pk).bit_count()
             if nd < best_nd:
                 best_nd = nd
-                best_e = e
+                best_eb = lsb
                 if nd == 1:
                     break
             x ^= lsb
-        pk &= ~nbr[best_e]
+        pk &= ~nbr_b[best_eb]
     if lb_pk2 > root_lb:
         root_lb = lb_pk2
 
-    # LB 3: Integer dual feasible bound (y_i = SCALE // max_size(i) + greedy slack raising)
+    # Integer dual feasible bound (y_i = SCALE // max_size(i) + greedy slack raising)
     y = [0] * u
     unassigned = full
     for s in smasks:
@@ -322,7 +232,6 @@ def solve_component(alive_u, masks):
             unassigned ^= newly
             if not unassigned:
                 break
-    # Compute slacks and greedily raise y_i
     slack = [SCALE] * m
     for i, s in enumerate(smasks):
         tot = 0
@@ -355,227 +264,472 @@ def solve_component(alive_u, masks):
     if lb_dual > root_lb:
         root_lb = lb_dual
 
+    # --- Fast Deterministic Upper Bounds + Bitmask Local Search (2->1 and 3->2) ---
+    def prune_cover(chosen):
+        if len(chosen) <= 2:
+            return chosen
+        c1 = c2 = 0
+        for s in chosen:
+            c2 |= c1 & s
+            c1 |= s
+        only1 = c1 & ~c2
+        kept = list(chosen)
+        i = len(kept) - 1
+        while i >= 0:
+            if not (kept[i] & only1):
+                kept.pop(i)
+                c1 = c2 = 0
+                for s in kept:
+                    c2 |= c1 & s
+                    c1 |= s
+                only1 = c1 & ~c2
+            i -= 1
+        return kept
+
+    def greedy_min_deg(rem_init, init_chosen):
+        rem = rem_init
+        ch = list(init_chosen)
+        while rem:
+            c_mask = cov_b[rem & -rem]
+            best_s = 0
+            best_c = 0
+            while c_mask:
+                sb = c_mask & -c_mask
+                s = smask_b[sb]
+                cnt = (s & rem).bit_count()
+                if cnt > best_c:
+                    best_c = cnt
+                    best_s = s
+                c_mask ^= sb
+            ch.append(best_s)
+            rem &= ~best_s
+        return prune_cover(ch)
+
+    def ls_2to1(cover):
+        stop_k = root_lb if root_lb > 2 else 2
+        while len(cover) > stop_k:
+            k = len(cover)
+            c1 = c2 = c3 = 0
+            for s in cover:
+                c3 |= c2 & s
+                c2 |= c1 & s
+                c1 |= s
+            o1 = c1 & ~c2
+            o2 = c2 & ~c3
+            u1 = [s & o1 for s in cover]
+            u1c = [v.bit_count() for v in u1]
+            improved = False
+            for i in range(k):
+                ci = u1c[i]
+                if ci > max_k:
+                    continue
+                si = cover[i]
+                u1i = u1[i]
+                for j in range(i + 1, k):
+                    if ci + u1c[j] > max_k:
+                        continue
+                    sj = cover[j]
+                    rem = u1i | u1[j] | (si & sj & o2)
+                    if rem.bit_count() > max_k:
+                        continue
+                    cand = all_avail
+                    p = rem
+                    while p and cand:
+                        el = p & -p
+                        cand &= cov_b[el]
+                        p ^= el
+                    if cand:
+                        cover = prune_cover(
+                            [cover[t] for t in range(k) if t != i and t != j]
+                            + [smask_b[cand & -cand]]
+                        )
+                        improved = True
+                        break
+                if improved:
+                    break
+            if not improved:
+                break
+        return cover
+
+    def ls_3to2(cover):
+        two_k = 2 * max_k
+        stop_k = root_lb if root_lb > 2 else 2
+        while len(cover) > stop_k:
+            cover = ls_2to1(cover)
+            if len(cover) <= stop_k:
+                break
+            k = len(cover)
+            c1 = c2 = c3 = c4 = 0
+            for s in cover:
+                c4 |= c3 & s
+                c3 |= c2 & s
+                c2 |= c1 & s
+                c1 |= s
+            o1 = c1 & ~c2
+            o2 = c2 & ~c3
+            o3 = c3 & ~c4
+            u1 = [s & o1 for s in cover]
+            u1c = [v.bit_count() for v in u1]
+            improved = False
+            for i in range(k):
+                ci = u1c[i]
+                if ci > two_k:
+                    continue
+                si = cover[i]
+                u1i = u1[i]
+                for j in range(i + 1, k):
+                    if ci + u1c[j] > two_k:
+                        continue
+                    sj = cover[j]
+                    sij_u1 = u1i | u1[j] | (si & sj & o2)
+                    sij_cnt = sij_u1.bit_count()
+                    if sij_cnt > two_k:
+                        continue
+                    sij_or = si | sj
+                    sij_and = si & sj
+                    for l in range(j + 1, k):
+                        if sij_cnt + u1c[l] > two_k:
+                            continue
+                        sl = cover[l]
+                        rem = sij_u1 | u1[l] | (sij_or & sl & o2) | (sij_and & sl & o3)
+                        if rem.bit_count() > two_k:
+                            continue
+                        c = cov_b[rem & -rem]
+                        found = None
+                        while c:
+                            sb = c & -c
+                            c ^= sb
+                            s1 = smask_b[sb]
+                            rem2 = rem & ~s1
+                            if not rem2:
+                                found = [s1]
+                                break
+                            if rem2.bit_count() > max_k:
+                                continue
+                            cand = all_avail
+                            p = rem2
+                            while p and cand:
+                                el = p & -p
+                                cand &= cov_b[el]
+                                p ^= el
+                            if cand:
+                                found = [s1, smask_b[cand & -cand]]
+                                break
+                        if found:
+                            cover = prune_cover(
+                                [cover[t] for t in range(k) if t != i and t != j and t != l]
+                                + found
+                            )
+                            improved = True
+                            break
+                    if improved:
+                        break
+                if improved:
+                    break
+            if not improved:
+                break
+        return cover
+
+    # Greedy 1: max newly covered elements
+    rem = full
+    chosen = []
+    while rem:
+        best_s = 0
+        best_c = 0
+        for s in smasks:
+            c = (s & rem).bit_count()
+            if c > best_c:
+                best_c = c
+                best_s = s
+        chosen.append(best_s)
+        rem &= ~best_s
+    best_cov = prune_cover(chosen)
+
+    # Greedy 2: rarest element first
+    if len(best_cov) > root_lb:
+        ch2 = greedy_min_deg(full, [])
+        if len(ch2) < len(best_cov):
+            best_cov = ch2
+
+    # Multi-start over subsets covering rarest element 0 + fast 2->1
+    if len(best_cov) > root_lb:
+        c0 = cov[0]
+        while c0 and len(best_cov) > root_lb:
+            sb = c0 & -c0
+            c0 ^= sb
+            s0 = smask_b[sb]
+            ch = ls_2to1(greedy_min_deg(full & ~s0, [s0]))
+            if len(ch) < len(best_cov):
+                best_cov = ch
+
+    # 3->2 local search on best cover
+    if len(best_cov) > root_lb:
+        best_cov = ls_3to2(best_cov)
+
+    ub = len(best_cov)
     if root_lb >= ub:
         return ub
 
-    # --- Exact IDA* Search with Memoization ---
-    all_avail = (1 << m) - 1
-    memo = {}
-    inv = INV
-    smasks_t = tuple(smasks)
-    cov_t = tuple(cov)
-    nbr_t = tuple(nbr)
+    # --- Exact IDA* Search with Incremental Size Buckets ---
+    # Precompute conflict_b[sb]: subsets intersecting smasks[i] (only when search is needed)
+    conflict_b = {}
+    root_absz = [0] * (max_k + 1)
+    for i, s in enumerate(smasks):
+        sb = bit[i]
+        root_absz[s.bit_count()] |= sb
+        cf = 0
+        x = s
+        while x:
+            lsb = x & -x
+            cf |= cov_b[lsb]
+            x ^= lsb
+        conflict_b[sb] = cf
 
-    def can_cover(rem, b, avail):
-        if not rem:
-            return True
-        if b == 0:
-            return False
-        if memo.get(rem, 0) > b:
-            return False
-
-        orig_rem = rem
-        orig_b = b
-
-        # Fast b == 1 check
-        if b == 1:
-            cand = avail
-            p = rem
-            while p and cand:
-                lsb = p & -p
-                cand &= cov_t[lsb.bit_length() - 1]
-                p ^= lsb
-            if cand:
-                return True
-            memo[orig_rem] = 2
-            return False
-
-        # Unit propagation (essential subsets) + find min-degree uncovered element
+    def can_cover(rem, b, avail, p_absz, cur_max_r, touched):
         while True:
-            best_deg = 99
-            best_c = 0
-            forced_any = False
-            p = rem
-            while p:
-                lsb = p & -p
-                c = cov_t[lsb.bit_length() - 1] & avail
-                if not c:
-                    memo[orig_rem] = orig_b + 1
-                    return False
-                if not (c & (c - 1)):
-                    si = c.bit_length() - 1
-                    rem &= ~smasks_t[si]
-                    avail ^= c
-                    b -= 1
-                    if not rem:
-                        return True
-                    if b == 0:
-                        memo[orig_rem] = orig_b + 1
-                        return False
-                    p &= rem
-                    forced_any = True
-                    continue
-                d = c.bit_count()
-                if d < best_deg:
-                    best_deg = d
-                    best_c = c
-                p ^= lsb
-            if not forced_any:
-                break
-            if memo.get(rem, 0) > b:
-                memo[orig_rem] = orig_b + 1
+            if not rem:
+                return True
+            if b == 0:
                 return False
+            rem_cnt = rem.bit_count()
+            if rem_cnt > b * cur_max_r:
+                return False
+
+            # Fast b == 1 check
             if b == 1:
                 cand = avail
                 p = rem
                 while p and cand:
                     lsb = p & -p
-                    cand &= cov_t[lsb.bit_length() - 1]
+                    cand &= cov_b[lsb]
                     p ^= lsb
-                if cand:
-                    return True
-                memo[orig_rem] = orig_b + 1
-                return False
+                return bool(cand)
 
-        # Fast inline b == 2 check
-        if b == 2:
-            c = best_c
-            av = avail
-            while c:
-                lsb = c & -c
-                c ^= lsb
-                av ^= lsb
-                rem2 = rem & ~smasks_t[lsb.bit_length() - 1]
-                if not rem2:
-                    return True
-                cand = av
-                p = rem2
-                while p and cand:
-                    el = p & -p
-                    cand &= cov_t[el.bit_length() - 1]
-                    p ^= el
-                if cand:
-                    return True
-            memo[orig_rem] = orig_b + 1
-            return False
-
-        # Tier 0: static volume bound
-        rem_cnt = rem.bit_count()
-        if rem_cnt > b * max_k:
-            memo[orig_rem] = orig_b + 1
-            return False
-
-        # Tier 1: fast bitmask packing bound
-        pk = rem
-        lb = 0
-        while pk:
-            lb += 1
-            if lb > b:
-                memo[orig_rem] = orig_b + 1
-                return False
-            lsb = pk & -pk
-            pk &= ~nbr_t[lsb.bit_length() - 1]
-
-        # Tier 2: dynamic residual size bound + dual 1/max_size bound + avail pruning
-        # Collect non-empty residual subsets and max residual size
-        max_r = 0
-        # Bucket by size (up to max_k) or collect (sz, s_mask)
-        res_list = []
-        av_new = 0
-        a = avail
-        while a:
-            lsb = a & -a
-            a ^= lsb
-            s = smasks_t[lsb.bit_length() - 1]
-            ov = s & rem
-            if ov:
-                av_new |= lsb
-                sz = ov.bit_count()
-                if sz > max_r:
-                    max_r = sz
-                res_list.append((sz, ov))
-        avail = av_new
-
-        if rem_cnt > b * max_r:
-            memo[orig_rem] = orig_b + 1
-            return False
-
-        if max_r <= 2:
-            # Exact solve via matching!
-            # Compact rem to 0..rem_cnt-1
-            emap = {}
-            idx_e = 0
-            p = rem
-            while p:
-                lsb = p & -p
-                emap[lsb] = idx_e
-                idx_e += 1
-                p ^= lsb
-            adj = [[] for _ in range(rem_cnt)]
-            seen_e = set()
-            for sz, ov in res_list:
-                if sz == 2 and ov not in seen_e:
-                    seen_e.add(ov)
-                    lsb = ov & -ov
-                    u1 = emap[lsb]
-                    u2 = emap[ov ^ lsb]
-                    adj[u1].append(u2)
-                    adj[u2].append(u1)
-            need = rem_cnt - max_matching_size(rem_cnt, adj)
-            if need <= b:
-                return True
-            memo[orig_rem] = orig_b + 1
-            return False
-
-        # Sort res_list descending by residual size for top-b sum and dual bound
-        res_list.sort(key=lambda t: t[0], reverse=True)
-        # Top-b sum bound
-        top_sum = 0
-        lim_b = b if b < len(res_list) else len(res_list)
-        for i in range(lim_b):
-            top_sum += res_list[i][0]
-        if top_sum < rem_cnt:
-            memo[orig_rem] = orig_b + 1
-            return False
-
-        # Dual 1/max_size(i) bound
-        unassigned = rem
-        y_sum = 0
-        b_scaled = b << 20
-        for sz, ov in res_list:
-            newly = unassigned & ov
-            if newly:
-                y_sum += newly.bit_count() * inv[sz]
-                if y_sum > b_scaled:
-                    memo[orig_rem] = orig_b + 1
-                    return False
-                unassigned ^= newly
-                if not unassigned:
+            # Unit propagation (essential subsets) + find min-degree uncovered element
+            while True:
+                best_deg = 99
+                best_c = 0
+                forced_any = False
+                p = rem
+                while p:
+                    lsb = p & -p
+                    c = cov_b[lsb] & avail
+                    if not c:
+                        return False
+                    if not (c & (c - 1)):
+                        rem &= ~smask_b[c]
+                        avail ^= c
+                        touched |= conflict_b[c]
+                        b -= 1
+                        if not rem:
+                            return True
+                        if b == 0:
+                            return False
+                        p &= rem
+                        forced_any = True
+                        continue
+                    if best_deg > 2:
+                        d = c.bit_count()
+                        if d < best_deg:
+                            best_deg = d
+                            best_c = c
+                    p ^= lsb
+                if not forced_any:
                     break
+                rem_cnt = rem.bit_count()
+                if rem_cnt > b * cur_max_r:
+                    return False
+                if b == 1:
+                    cand = avail
+                    p = rem
+                    while p and cand:
+                        lsb = p & -p
+                        cand &= cov_b[lsb]
+                        p ^= lsb
+                    return bool(cand)
 
-        # Branch on subsets in best_c, ordered by descending residual size
-        cands = []
-        c = best_c & avail
-        while c:
-            lsb = c & -c
-            c ^= lsb
-            si = lsb.bit_length() - 1
-            s = smasks_t[si]
-            cands.append(((s & rem).bit_count(), lsb, s))
-        cands.sort(reverse=True)
+            # Fast inline b == 2 check
+            if b == 2:
+                c = best_c
+                av = avail
+                while c:
+                    lsb = c & -c
+                    c ^= lsb
+                    av ^= lsb
+                    rem2 = rem & ~smask_b[lsb]
+                    if not rem2:
+                        return True
+                    if rem2.bit_count() > cur_max_r:
+                        continue
+                    cand = av
+                    p = rem2
+                    while p and cand:
+                        el = p & -p
+                        cand &= cov_b[el]
+                        p ^= el
+                    if cand:
+                        return True
+                return False
 
-        av = avail
-        nb = b - 1
-        for _, lsb, s in cands:
-            av ^= lsb
-            if can_cover(rem & ~s, nb, av):
-                return True
+            # Tier 1: fast bitmask packing bound
+            pk = rem
+            lb = 0
+            while pk:
+                lb += 1
+                if lb > b:
+                    return False
+                pk &= ~nbr_b[pk & -pk]
 
-        memo[orig_rem] = orig_b + 1
-        return False
+            # Tier 2: incremental residual size bucketing (only recompute touched subsets)
+            untouched = avail & ~touched
+            avail_by_sz = [ab & untouched for ab in p_absz]
+            av_new = untouched
+            a = avail & touched
+            while a:
+                lsb = a & -a
+                a ^= lsb
+                ov = smask_b[lsb] & rem
+                if ov:
+                    av_new |= lsb
+                    avail_by_sz[ov.bit_count()] |= lsb
+            avail = av_new
+
+            max_r = cur_max_r
+            while max_r > 0 and not avail_by_sz[max_r]:
+                max_r -= 1
+            cur_max_r = max_r
+
+            if rem_cnt > b * max_r:
+                return False
+
+            if max_r <= 2:
+                # Exact solve via maximum matching
+                emap = {}
+                idx_e = 0
+                p = rem
+                while p:
+                    lsb = p & -p
+                    emap[lsb] = idx_e
+                    idx_e += 1
+                    p ^= lsb
+                adj = [[] for _ in range(rem_cnt)]
+                seen_e = set()
+                e2 = avail_by_sz[2]
+                while e2:
+                    lsb = e2 & -e2
+                    e2 ^= lsb
+                    ov = smask_b[lsb] & rem
+                    if ov not in seen_e:
+                        seen_e.add(ov)
+                        b1 = ov & -ov
+                        u1 = emap[b1]
+                        u2 = emap[ov ^ b1]
+                        adj[u1].append(u2)
+                        adj[u2].append(u1)
+                return (rem_cnt - max_matching_size(rem_cnt, adj)) <= b
+
+            # Compute top-b sum, b-th size, and (b+1)-th size from size buckets
+            need = b
+            top_b = 0
+            sz_b = 0
+            sz_bp1 = 0
+            for sz in range(max_r, 0, -1):
+                ab = avail_by_sz[sz]
+                if ab:
+                    cnt = ab.bit_count()
+                    if need > 0:
+                        if cnt <= need:
+                            top_b += cnt * sz
+                            need -= cnt
+                            sz_b = sz
+                        else:
+                            top_b += need * sz
+                            sz_b = sz
+                            sz_bp1 = sz
+                            need = 0
+                            break
+                    else:
+                        sz_bp1 = sz
+                        break
+
+            if top_b < rem_cnt:
+                return False
+
+            slack_r = top_b - rem_cnt
+            # If omitting a max_r subset drops the top-b sum below rem_cnt, it is forced
+            if max_r > sz_bp1 + slack_r:
+                lsb = avail_by_sz[max_r] & -avail_by_sz[max_r]
+                rem &= ~smask_b[lsb]
+                avail ^= lsb
+                p_absz = avail_by_sz[: max_r + 1]
+                touched = conflict_b[lsb]
+                b -= 1
+                continue
+
+            # Exact slack filtering: drop subsets too small to complete a b-cover
+            min_sz = sz_b - slack_r
+            lo_sz = 1
+            if min_sz > 1:
+                kept = 0
+                for sz in range(min_sz, max_r + 1):
+                    kept |= avail_by_sz[sz]
+                lo_sz = min_sz
+                if kept != avail:
+                    avail = kept
+                    best_deg = 99
+                    best_c = 0
+                    forced_any = False
+                    p = rem
+                    while p:
+                        lsb = p & -p
+                        c = cov_b[lsb] & avail
+                        if not c:
+                            return False
+                        if not (c & (c - 1)):
+                            rem &= ~smask_b[c]
+                            avail ^= c
+                            p_absz = avail_by_sz[: max_r + 1]
+                            touched = conflict_b[c]
+                            b -= 1
+                            forced_any = True
+                            break
+                        if best_deg > 2:
+                            d = c.bit_count()
+                            if d < best_deg:
+                                best_deg = d
+                                best_c = c
+                        p ^= lsb
+                    if forced_any:
+                        continue
+
+            # Branch on subsets in best_c ordered by descending residual size, skipping subsumed
+            av = avail
+            nb = b - 1
+            child_absz = avail_by_sz[: max_r + 1]
+            tried = []
+            for sz in range(max_r, lo_sz - 1, -1):
+                c = best_c & avail_by_sz[sz]
+                while c:
+                    lsb = c & -c
+                    c ^= lsb
+                    av ^= lsb
+                    s = smask_b[lsb]
+                    ov = s & rem
+                    if tried:
+                        skip = False
+                        for prev_ov in tried:
+                            if not (ov & ~prev_ov):
+                                skip = True
+                                break
+                        if skip:
+                            continue
+                    tried.append(ov)
+                    if can_cover(rem & ~s, nb, av, child_absz, max_r, conflict_b[lsb]):
+                        return True
+            return False
 
     for limit in range(root_lb, ub):
-        if can_cover(full, limit, all_avail):
+        if can_cover(full, limit, all_avail, root_absz, max_k, 0):
             return limit
     return ub
 
